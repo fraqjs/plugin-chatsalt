@@ -17,12 +17,15 @@ import {
 } from './auto/judge';
 import { type AutoReply, AutoScheduler } from './auto/scheduler';
 import { cacheBreakpoint, cacheLatestStepMessage } from './cache';
+import { DeepSeekSearchClient, type DeepSeekSearchOptions } from './deepseek-search';
 import { MemoryStore } from './memory';
 import { DEFAULT_RECOMMENDED_FACES, faceName, parseMilkyCodes } from './milky';
 import { buildPromptMessage, buildSystemPrompt, extractSenderName } from './prompt';
 import {
+  deepseekWebSearchTool,
   describeImageTool,
   externalWebSearchTool,
+  extractQuestionText,
   getMessageTool,
   memoryTools,
   openWebPageTool,
@@ -68,6 +71,7 @@ export interface ChatsaltPluginOptions {
     enabled?: boolean;
     model?: string;
   };
+  deepseekWebSearch?: { enabled?: boolean } & Partial<DeepSeekSearchOptions>;
   webPage?: {
     enabled?: boolean;
     timeoutMs?: number;
@@ -200,9 +204,13 @@ export const ChatsaltPlugin = definePlugin({
     const builtinWebSearchEnabled = options.builtinWebSearch?.enabled ?? false;
     const externalWebSearchEnabled = options.externalWebSearch?.enabled ?? false;
     const externalWebSearchModel = ctx.ai.model(options.externalWebSearch?.model ?? options.chatModel);
-    if (builtinWebSearchEnabled && externalWebSearchEnabled) {
-      throw new Error('Cannot enable both builtinWebSearch and externalWebSearch at the same time.');
+    const deepseekWebSearchEnabled = options.deepseekWebSearch?.enabled ?? false;
+    if ([builtinWebSearchEnabled, externalWebSearchEnabled, deepseekWebSearchEnabled].filter(Boolean).length > 1) {
+      throw new Error('Only one of builtinWebSearch, externalWebSearch and deepseekWebSearch can be enabled.');
     }
+    const deepseekSearchClient = deepseekWebSearchEnabled
+      ? new DeepSeekSearchClient(options.deepseekWebSearch as DeepSeekSearchOptions)
+      : undefined;
 
     const webPageEnabled = options.webPage?.enabled ?? false;
     const webPageTimeoutMs = options.webPage?.timeoutMs ?? 10_000;
@@ -233,7 +241,7 @@ export const ChatsaltPlugin = definePlugin({
         persona: options.persona,
         disableBuiltinSecurityPrompt,
         memoryEnabled,
-        webSearchEnabled: builtinWebSearchEnabled || externalWebSearchEnabled,
+        webSearchEnabled: builtinWebSearchEnabled || externalWebSearchEnabled || deepseekWebSearchEnabled,
         webPageEnabled,
         githubEnabled,
         richTextEnabled,
@@ -541,6 +549,13 @@ export const ChatsaltPlugin = definePlugin({
         if (externalWebSearchEnabled) {
           tools.web_search = externalWebSearchTool({ ctx, model: externalWebSearchModel });
         }
+        if (deepseekSearchClient) {
+          tools.web_search = deepseekWebSearchTool({
+            ctx,
+            client: deepseekSearchClient,
+            question: extractQuestionText(data, self_id),
+          });
+        }
         if (webPageEnabled) {
           tools.open_web_page = openWebPageTool({
             ctx,
@@ -595,7 +610,7 @@ export const ChatsaltPlugin = definePlugin({
               case 'forget':
                 reactFaceIfNotReacted(face_Learn);
                 break;
-              default: // get_message, external_web_search, github tools
+              default: // get_message, web_search, github tools
                 reactFaceIfNotReacted(face_Busy);
                 break;
             }
@@ -738,6 +753,9 @@ export const ChatsaltPlugin = definePlugin({
       }
       if (externalWebSearchEnabled) {
         information.push(`网页搜索模型: ${stringifyModel(externalWebSearchModel)}`);
+      }
+      if (deepseekWebSearchEnabled) {
+        information.push('网页搜索: DeepSeek Search API');
       }
       await session.reply(msg`${information.join('\n')}`);
     });

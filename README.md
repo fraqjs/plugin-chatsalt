@@ -88,6 +88,12 @@ chatsalt:
 | `builtinWebSearch.enabled` | `false` | 是否启用模型内置的网页搜索工具，见下文 |
 | `externalWebSearch.enabled` | `false` | 是否启用外部网页搜索工具，即由另一个模型执行搜索 |
 | `externalWebSearch.model` | 同 `chatModel` | 执行外部网页搜索的模型，同样只支持下文列出的三种提供商 |
+| `deepseekWebSearch.enabled` | `false` | 是否启用 [DeepSeek Search API](https://api-docs.deepseek.com/zh-cn/guides/search/) 作为网页搜索工具，与对话模型无关 |
+| `deepseekWebSearch.apiKey` | — | DeepSeek API Key，启用时必填，例如 `${{ env:DEEPSEEK_API_KEY }}` |
+| `deepseekWebSearch.baseURL` | `https://api.deepseek.com` | API 根地址 |
+| `deepseekWebSearch.count` | `5` | 每次搜索返回的结果条数（1～50） |
+| `deepseekWebSearch.timeoutMs` | `10000` | 单次请求超时时间（毫秒） |
+| `deepseekWebSearch.maxRetries` | `1` | 遇到超时、限流（429）或服务端错误时的重试次数 |
 | `webPage.enabled` | `false` | 是否允许模型读取上下文中明确提供的 HTTP 或 HTTPS URL |
 | `webPage.timeoutMs` | `10000` | 单次请求超时时间（毫秒） |
 | `webPage.maxResponseBytes` | `2097152`（2 MiB） | 最大响应正文大小 |
@@ -97,6 +103,10 @@ chatsalt:
 | `github.token` | — | GitHub 访问令牌，启用 GitHub 工具时必填，例如 `${{ env:GITHUB_TOKEN }}` |
 
 模型内置网页搜索目前仅支持以下 AI SDK 提供商的模型：`@ai-sdk/anthropic`、`@ai-sdk/google`、`@ai-sdk/openai`。启用前请确认你使用的模型本身支持网页搜索工具，否则可能导致模型无法正常工作。
+
+`builtinWebSearch`、`externalWebSearch` 和 `deepseekWebSearch` 最多只能启用一个。
+
+DeepSeek Search API 按成功请求次数计费（每 1000 次 5 元，无结果不计费）。搜索时会把触发对话的消息文本（截取前 128 个字符）作为 `ori_question` 一并发送给 DeepSeek，帮助搜索引擎理解意图。API Key 无效或账户余额不足时，会在 WebUI 中记录工具调用警告。
 
 网页读取支持 HTML、JSON、XML、Markdown、CSV 和纯文本；XML 只作为文本读取，不会解析外部实体。
 
