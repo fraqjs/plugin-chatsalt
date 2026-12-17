@@ -57,6 +57,7 @@ export function App() {
     autoRefresh,
     toggleAutoRefresh,
     refresh,
+    updateMemory,
     removeMemory,
   } = useDashboard();
 
@@ -377,6 +378,7 @@ export function App() {
                     enabled={data.memoryEnabled}
                     filter={memoriesFilter}
                     onFilterChange={setMemoriesFilter}
+                    onUpdateMemory={updateMemory}
                     onDeleteMemory={removeMemory}
                   />
                 </TabsContent>

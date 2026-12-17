@@ -143,26 +143,52 @@ export function getMessageTool({ ctx, scene, peerId, thread }: GetMessageToolOpt
   });
 }
 
-export function memoryTools(store: MemoryStore, scope: MemoryScope): Record<'remember' | 'forget', ai.Tool> {
+export function memoryTools(
+  store: MemoryStore,
+  scope: MemoryScope,
+): Record<'add_memory' | 'update_memory' | 'delete_memory', ai.Tool> {
   return {
-    remember: ai.tool({
-      description: '记住一条有关当前会话对象的记忆',
+    add_memory: ai.tool({
+      description: '新增一条有关当前会话对象的记忆',
       inputSchema: z.object({
         content: z.string().describe('记忆的内容'),
       }),
       execute: async (input) => {
-        const entry = await store.remember(scope, input.content);
+        if (!input.content.trim()) {
+          return { ok: false, error: '记忆内容不能为空。' };
+        }
+        const entry = await store.add(scope, input.content);
         return { ok: true, result: entry };
       },
     }),
-    forget: ai.tool({
-      description: '忘记一条有关当前会话对象的记忆',
+    update_memory: ai.tool({
+      description: '修改一条有关当前会话对象的已有记忆',
       inputSchema: z.object({
-        id: z.number().describe('记忆的 ID'),
+        id: z.number().describe('要修改的记忆 ID'),
+        content: z.string().describe('修改后的完整记忆内容'),
       }),
       execute: async (input) => {
-        const success = await store.forget(scope, input.id);
-        return { ok: success };
+        if (!input.content.trim()) {
+          return { ok: false, error: '记忆内容不能为空。' };
+        }
+        const entry = await store.update(scope, input.id, input.content);
+        if (!entry) {
+          return { ok: false, error: `找不到 id 为 ${input.id} 的记忆。` };
+        }
+        return { ok: true, result: entry };
+      },
+    }),
+    delete_memory: ai.tool({
+      description: '删除一条有关当前会话对象的记忆',
+      inputSchema: z.object({
+        id: z.number().describe('要删除的记忆 ID'),
+      }),
+      execute: async (input) => {
+        const success = await store.delete(scope, input.id);
+        if (!success) {
+          return { ok: false, error: `找不到 id 为 ${input.id} 的记忆。` };
+        }
+        return { ok: true };
       },
     }),
   };

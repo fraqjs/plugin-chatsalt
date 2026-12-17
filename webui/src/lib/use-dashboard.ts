@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { ApiUnauthorizedError, deleteMemoryById, fetchDashboardSnapshot } from './api';
+import { ApiUnauthorizedError, deleteMemoryById, fetchDashboardSnapshot, updateMemoryById } from './api';
 import type { DashboardData } from './types';
 
 const POLL_INTERVAL_MS = 15_000;
@@ -17,6 +17,7 @@ export interface DashboardState {
   autoRefresh: boolean;
   toggleAutoRefresh: () => void;
   refresh: (manual?: boolean) => Promise<void>;
+  updateMemory: (id: number, content: string) => Promise<void>;
   removeMemory: (id: number) => Promise<void>;
 }
 
@@ -133,6 +134,27 @@ export function useDashboard(): DashboardState {
     setAutoRefresh((prev) => !prev);
   }, []);
 
+  const updateMemory = useCallback(async (id: number, content: string) => {
+    try {
+      const updated = await updateMemoryById(id, content);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              memories: prev.memories
+                .map((item) => (item.id === id ? updated : item))
+                .sort((a, b) => b.updated_at - a.updated_at || b.id - a.id),
+            }
+          : prev,
+      );
+    } catch (error) {
+      if (error instanceof ApiUnauthorizedError) {
+        setUnauthorized(true);
+      }
+      throw error;
+    }
+  }, []);
+
   const removeMemory = useCallback(async (id: number) => {
     try {
       await deleteMemoryById(id);
@@ -156,6 +178,7 @@ export function useDashboard(): DashboardState {
     autoRefresh,
     toggleAutoRefresh,
     refresh,
+    updateMemory,
     removeMemory,
   };
 }

@@ -377,6 +377,33 @@ export const ChatsaltPlugin = definePlugin({
               memories: (await memoryStore?.list(memoryRecordLimit)) ?? [],
             }),
           );
+          api.patch('/memories/:id', async (c) => {
+            if (!memoryStore) {
+              return c.json({ error: 'Memory is not enabled' }, 404);
+            }
+            const id = Number(c.req.param('id'));
+            if (!Number.isSafeInteger(id) || id <= 0) {
+              return c.json({ error: 'Invalid memory id' }, 400);
+            }
+            let body: unknown;
+            try {
+              body = await c.req.json();
+            } catch {
+              return c.json({ error: 'Invalid JSON body' }, 400);
+            }
+            const content =
+              typeof body === 'object' && body !== null && 'content' in body && typeof body.content === 'string'
+                ? body.content.trim()
+                : '';
+            if (!content) {
+              return c.json({ error: 'Memory content must not be empty' }, 400);
+            }
+            const updated = await memoryStore.updateById(id, content);
+            if (!updated) {
+              return c.json({ error: 'Memory not found' }, 404);
+            }
+            return c.json({ ok: true, memory: updated });
+          });
           api.delete('/memories/:id', async (c) => {
             if (!memoryStore) {
               return c.json({ error: 'Memory is not enabled' }, 404);
@@ -642,8 +669,9 @@ export const ChatsaltPlugin = definePlugin({
               case 'view_image':
                 reactFaceIfNotReacted(face_OpenEyes);
                 break;
-              case 'remember':
-              case 'forget':
+              case 'add_memory':
+              case 'update_memory':
+              case 'delete_memory':
                 reactFaceIfNotReacted(face_Learn);
                 break;
               default: // get_message, web_search, github tools

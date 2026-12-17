@@ -56,6 +56,7 @@ export interface MemoryRecord {
   peer_id: number;
   content: string;
   created_at: number;
+  updated_at: number;
 }
 
 export interface AutoThresholds {

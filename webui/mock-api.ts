@@ -51,7 +51,7 @@ function createInitialMockState() {
         toolActivity: [
           { name: 'web_search', callCount: 1, durationMs: 890 },
           { name: 'open_web_page', callCount: 1, durationMs: 290 },
-          { name: 'remember', callCount: 1, durationMs: 80 },
+          { name: 'add_memory', callCount: 1, durationMs: 80 },
         ],
       },
       {
@@ -417,7 +417,8 @@ function createInitialMockState() {
         scene: 'group',
         peer_id: 987654321,
         content: '群友阿光主玩舞萌 DX，目前 Rating 15420，最喜欢打体力谱。\n近期目标：把潘多拉白谱打到 100.5%。',
-        created_at: now - 60 * min,
+        created_at: now - 3 * 60 * min,
+        updated_at: now - 60 * min,
       },
       {
         id: 39,
@@ -426,6 +427,7 @@ function createInitialMockState() {
         peer_id: 123456789,
         content: '本群每周五晚上 8 点会约机厅拼机，常去万达二楼机厅。',
         created_at: now - 12 * 60 * min,
+        updated_at: now - 12 * 60 * min,
       },
       {
         id: 17,
@@ -434,6 +436,7 @@ function createInitialMockState() {
         peer_id: 555666777,
         content: '对方是插件作者的测试账号，偏好简短直接的回复风格。',
         created_at: Date.parse('2025-11-08T14:22:00+08:00'),
+        updated_at: Date.parse('2025-11-08T14:22:00+08:00'),
       },
     ],
   };
@@ -500,13 +503,50 @@ export function chatsaltMockApiPlugin(): Plugin {
           return;
         }
 
-        const deleteMatch = /^\/memories\/(\d+)$/.exec(route);
-        if (deleteMatch && req.method === 'DELETE') {
+        const memoryMatch = /^\/memories\/(\d+)$/.exec(route);
+        if (memoryMatch && req.method === 'PATCH') {
           if (scenario === 'disabled') {
             sendJson(res, 404, { error: 'Memory is not enabled' });
             return;
           }
-          const id = Number(deleteMatch[1]);
+          const id = Number(memoryMatch[1]);
+          const chunks: Buffer[] = [];
+          req.on('data', (chunk: Buffer) => chunks.push(chunk));
+          req.on('end', () => {
+            let body: unknown;
+            try {
+              body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              sendJson(res, 400, { error: 'Invalid JSON body' });
+              return;
+            }
+            const content =
+              typeof body === 'object' && body !== null && 'content' in body && typeof body.content === 'string'
+                ? body.content.trim()
+                : '';
+            if (!content) {
+              sendJson(res, 400, { error: 'Memory content must not be empty' });
+              return;
+            }
+            const item = state.memories.find((memory) => memory.id === id);
+            if (!item) {
+              sendJson(res, 404, { error: 'Memory not found' });
+              return;
+            }
+            item.content = content;
+            item.updated_at = Date.now();
+            state.memories.sort((a, b) => b.updated_at - a.updated_at || b.id - a.id);
+            sendJson(res, 200, { ok: true, memory: item });
+          });
+          return;
+        }
+
+        if (memoryMatch && req.method === 'DELETE') {
+          if (scenario === 'disabled') {
+            sendJson(res, 404, { error: 'Memory is not enabled' });
+            return;
+          }
+          const id = Number(memoryMatch[1]);
           const index = state.memories.findIndex((item) => item.id === id);
           if (index === -1) {
             sendJson(res, 404, { error: 'Memory not found' });

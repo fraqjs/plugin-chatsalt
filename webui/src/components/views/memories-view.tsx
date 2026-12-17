@@ -1,4 +1,4 @@
-import { BrainIcon, CheckIcon, CircleAlertIcon, LoaderCircleIcon, Trash2Icon, XIcon } from 'lucide-react';
+import { BrainIcon, CheckIcon, CircleAlertIcon, LoaderCircleIcon, PencilIcon, Trash2Icon, XIcon } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import { CopyButton } from '@/components/common/copy-button';
@@ -33,6 +33,7 @@ export function MemoriesView({
   enabled,
   filter,
   onFilterChange,
+  onUpdateMemory,
   onDeleteMemory,
 }: {
   records: MemoryRecord[];
@@ -40,11 +41,15 @@ export function MemoriesView({
   enabled: boolean;
   filter: MemoriesFilter;
   onFilterChange: (next: MemoriesFilter) => void;
+  onUpdateMemory: (id: number, content: string) => Promise<void>;
   onDeleteMemory: (id: number) => Promise<void>;
 }) {
+  const [editingId, setEditingId] = useState<number>();
+  const [draftContent, setDraftContent] = useState('');
+  const [savingId, setSavingId] = useState<number>();
   const [confirmId, setConfirmId] = useState<number>();
   const [deletingId, setDeletingId] = useState<number>();
-  const [deleteError, setDeleteError] = useState<string>();
+  const [actionError, setActionError] = useState<string>();
 
   const hasMultipleBots = useMemo(() => {
     return new Set(records.map((r) => r.self_id)).size > 1;
@@ -99,14 +104,47 @@ export function MemoriesView({
   const popoverActiveCount = filter.scope !== 'all' ? 1 : 0;
   const hasActiveFilters = filter.query.trim().length > 0 || filter.scene !== 'all' || popoverActiveCount > 0;
 
+  const handleStartEdit = (record: MemoryRecord) => {
+    setConfirmId(undefined);
+    setActionError(undefined);
+    setEditingId(record.id);
+    setDraftContent(record.content);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingId(undefined);
+    setDraftContent('');
+  };
+
+  const handleSaveEdit = async (record: MemoryRecord) => {
+    const trimmed = draftContent.trim();
+    if (!trimmed) {
+      return;
+    }
+    if (trimmed === record.content) {
+      handleCancelEdit();
+      return;
+    }
+    setSavingId(record.id);
+    setActionError(undefined);
+    try {
+      await onUpdateMemory(record.id, trimmed);
+      handleCancelEdit();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : `修改记忆 #${record.id} 失败`);
+    } finally {
+      setSavingId(undefined);
+    }
+  };
+
   const handleConfirmDelete = async (id: number) => {
     setDeletingId(id);
-    setDeleteError(undefined);
+    setActionError(undefined);
     try {
       await onDeleteMemory(id);
       setConfirmId(undefined);
     } catch (error) {
-      setDeleteError(error instanceof Error ? error.message : `删除记忆 #${id} 失败`);
+      setActionError(error instanceof Error ? error.message : `删除记忆 #${id} 失败`);
     } finally {
       setDeletingId(undefined);
     }
@@ -127,17 +165,17 @@ export function MemoriesView({
       <EmptyState
         icon={BrainIcon}
         title="暂无记忆记录"
-        description="机器人在对话中调用 remember 工具后，记忆将显示在这里。"
+        description="机器人在对话中调用 add_memory 工具后，记忆将显示在这里。"
       />
     );
   }
 
   return (
     <div className="space-y-3">
-      {deleteError ? (
+      {actionError ? (
         <Alert variant="destructive">
           <CircleAlertIcon aria-hidden="true" />
-          <AlertDescription>{deleteError}</AlertDescription>
+          <AlertDescription>{actionError}</AlertDescription>
         </Alert>
       ) : null}
 
@@ -194,8 +232,15 @@ export function MemoriesView({
       ) : (
         <div className="overflow-hidden rounded-lg border bg-card divide-y">
           {filtered.map((record) => {
+            const isEditing = editingId === record.id;
+            const isSaving = savingId === record.id;
             const isConfirming = confirmId === record.id;
             const isDeleting = deletingId === record.id;
+            const displayTime = record.updated_at || record.created_at;
+            const timeTooltip =
+              record.updated_at && record.updated_at !== record.created_at
+                ? `更新于 ${formatFullTime(record.updated_at)} · 创建于 ${formatFullTime(record.created_at)}`
+                : formatFullTime(record.created_at);
             return (
               <article key={record.id} className="group px-4 py-3 transition-colors hover:bg-surface/40">
                 <div className="flex items-center justify-between gap-2">
@@ -212,16 +257,43 @@ export function MemoriesView({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
-                    <Tip content={formatFullTime(record.created_at)}>
+                    <Tip content={timeTooltip}>
                       <time
                         className="mr-1 font-mono text-xs tabular-nums text-muted-foreground"
-                        dateTime={new Date(record.created_at).toISOString()}
+                        dateTime={new Date(displayTime).toISOString()}
                       >
-                        {formatTime(record.created_at, { includeYear: true })}
+                        {formatTime(displayTime, { includeYear: true })}
                       </time>
                     </Tip>
 
-                    {isConfirming ? (
+                    {isEditing ? (
+                      <>
+                        <Tip content="保存修改 (⌘/Ctrl+Enter)">
+                          <Button
+                            type="button"
+                            variant="default"
+                            size="icon-xs"
+                            disabled={isSaving || draftContent.trim().length === 0}
+                            aria-label={`保存记忆 #${record.id}`}
+                            onClick={() => void handleSaveEdit(record)}
+                          >
+                            {isSaving ? <LoaderCircleIcon className="animate-spin" /> : <CheckIcon />}
+                          </Button>
+                        </Tip>
+                        <Tip content="取消">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            disabled={isSaving}
+                            aria-label="取消修改"
+                            onClick={handleCancelEdit}
+                          >
+                            <XIcon />
+                          </Button>
+                        </Tip>
+                      </>
+                    ) : isConfirming ? (
                       <>
                         <Tip content="确认删除">
                           <Button
@@ -251,12 +323,28 @@ export function MemoriesView({
                     ) : (
                       <div className="flex items-center gap-0.5 sm:opacity-65 sm:transition-opacity sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
                         <CopyButton text={record.content} label="复制记忆" />
+                        <Tip content="修改记忆">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() => handleStartEdit(record)}
+                            className="text-muted-foreground hover:text-foreground"
+                            aria-label={`修改记忆 #${record.id}`}
+                          >
+                            <PencilIcon />
+                          </Button>
+                        </Tip>
                         <Tip content="删除记忆">
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon-xs"
-                            onClick={() => setConfirmId(record.id)}
+                            onClick={() => {
+                              setEditingId(undefined);
+                              setActionError(undefined);
+                              setConfirmId(record.id);
+                            }}
                             className="text-muted-foreground hover:text-destructive"
                             aria-label={`删除记忆 #${record.id}`}
                           >
@@ -268,9 +356,29 @@ export function MemoriesView({
                   </div>
                 </div>
 
-                <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
-                  {record.content}
-                </p>
+                {isEditing ? (
+                  <textarea
+                    value={draftContent}
+                    onChange={(event) => setDraftContent(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        handleCancelEdit();
+                      } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                        event.preventDefault();
+                        void handleSaveEdit(record);
+                      }
+                    }}
+                    disabled={isSaving}
+                    rows={Math.max(2, Math.min(6, draftContent.split('\n').length + 1))}
+                    aria-label={`编辑记忆 #${record.id} 内容`}
+                    className="mt-2 w-full min-w-0 resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  />
+                ) : (
+                  <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
+                    {record.content}
+                  </p>
+                )}
               </article>
             );
           })}

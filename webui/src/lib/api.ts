@@ -1,4 +1,4 @@
-import type { ActivityResponse, AutoData, MemoriesResponse } from './types';
+import type { ActivityResponse, AutoData, MemoriesResponse, MemoryRecord } from './types';
 
 const apiBase = '/webui/chatsalt/api/';
 
@@ -78,6 +78,23 @@ export async function fetchDashboardSnapshot(signal?: AbortSignal): Promise<Dash
     errors,
     unauthorized,
   };
+}
+
+export async function updateMemoryById(id: number, content: string): Promise<MemoryRecord> {
+  const response = await fetch(`${apiBase}memories/${id}`, {
+    method: 'PATCH',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (response.status === 401) {
+    throw new ApiUnauthorizedError();
+  }
+  if (!response.ok) {
+    throw new ApiRequestError(`修改记忆 #${id} 失败 (HTTP ${response.status})`, response.status);
+  }
+  const payload = (await response.json()) as { memory: MemoryRecord };
+  return payload.memory;
 }
 
 export async function deleteMemoryById(id: number): Promise<void> {
