@@ -20,6 +20,7 @@ import { cacheBreakpoint, cacheLatestStepMessage } from './cache';
 import { DeepSeekSearchClient, type DeepSeekSearchOptions } from './deepseek-search';
 import { MemoryStore } from './memory';
 import { DEFAULT_RECOMMENDED_FACES, faceName, parseMilkyCodes } from './milky';
+import { PeerNameCache } from './peer-cache';
 import { buildPromptMessage, buildSystemPrompt, extractSenderName } from './prompt';
 import {
   deepseekWebSearchTool,
@@ -264,6 +265,7 @@ export const ChatsaltPlugin = definePlugin({
       warningLimit: options.webui?.warningLimit ?? 100,
       autoDecisionLimit: options.webui?.autoDecisionLimit ?? 300,
     });
+    const peerNames = new PeerNameCache();
     const autoEnabled = options.auto?.enabled ?? false;
     const autoShadow = options.auto?.shadow ?? false;
     let autoScheduler: AutoScheduler | undefined;
@@ -342,20 +344,30 @@ export const ChatsaltPlugin = definePlugin({
     }
 
     const memoryRecordLimit = options.webui?.memoryLimit ?? 500;
+    const autoThresholds =
+      autoEnabled && options.auto ? { ...defaultThresholds, ...options.auto.thresholds } : undefined;
+    const autoGroups = autoEnabled && options.auto ? [...options.auto.groups] : [];
+    const autoInterject = autoEnabled && options.auto ? (options.auto.interject ?? defaultInterjectRules) : undefined;
     if (ctx.webui && (options.webui?.enabled ?? true)) {
       ctx.webui.mount({
         assets: new URL('../dist/webui', import.meta.url),
         routes(api) {
           api.get('/activity', (c) =>
             c.json({
+              version: pkg.version,
+              chatModel: stringifyModel(chatModel),
               conversations: activity.listConversations(),
               warnings: activity.listWarnings(),
+              peerNames: peerNames.snapshot(),
             }),
           );
           api.get('/auto', (c) =>
             c.json({
               enabled: autoScheduler !== undefined,
               shadow: autoShadow,
+              groups: autoGroups,
+              thresholds: autoThresholds,
+              interject: autoInterject,
               decisions: activity.listAutoDecisions(),
             }),
           );
@@ -365,6 +377,20 @@ export const ChatsaltPlugin = definePlugin({
               memories: (await memoryStore?.list(memoryRecordLimit)) ?? [],
             }),
           );
+          api.delete('/memories/:id', async (c) => {
+            if (!memoryStore) {
+              return c.json({ error: 'Memory is not enabled' }, 404);
+            }
+            const id = Number(c.req.param('id'));
+            if (!Number.isSafeInteger(id) || id <= 0) {
+              return c.json({ error: 'Invalid memory id' }, 400);
+            }
+            const deleted = await memoryStore.deleteById(id);
+            if (!deleted) {
+              return c.json({ error: 'Memory not found' }, 404);
+            }
+            return c.json({ ok: true });
+          });
         },
       });
       ctx.logger.info('Chatsalt WebUI registered at /webui/chatsalt/');
@@ -406,7 +432,12 @@ export const ChatsaltPlugin = definePlugin({
       return false;
     }
 
+    ctx.on('group_name_change', ({ data }) => {
+      peerNames.set('group', data.group_id, data.new_group_name);
+    });
+
     ctx.on('message_receive', async ({ self_id, data }) => {
+      peerNames.observeMessage(data);
       const triggered = shouldTriggerChat(self_id, data);
       if (data.message_scene === 'group') {
         autoScheduler?.observe(self_id, data, triggered);
@@ -597,6 +628,11 @@ export const ChatsaltPlugin = definePlugin({
           temperature: temperature,
           stopWhen: ai.stepCountIs(maxToolSteps),
           prepareStep: cacheLatestStepMessage,
+          // Keep multi-step Responses API calls stateless so follow-up steps send full items
+          // (including encrypted reasoning) instead of server-stored `item_reference` pointers.
+          providerOptions: {
+            openai: { store: false },
+          },
           onToolExecutionStart: (e) => {
             if (debug_logAllToolCalls) {
               ctx.logger.debug(`Tool call (${e.toolCall.toolName}) <- ${JSON.stringify(e.toolCall.input)}`);

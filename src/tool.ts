@@ -88,6 +88,9 @@ export function describeImageTool({ ctx, thread, visionModel }: DescribeImageToo
         const question = input.question || '请描述这张图片的内容。';
         const { text } = await ai.generateText({
           model: visionModel,
+          providerOptions: {
+            openai: { store: false },
+          },
           messages: [
             {
               role: 'user',
@@ -195,6 +198,9 @@ export function externalWebSearchTool({ ctx, model }: ExternalWebSearchToolOptio
       try {
         const { text } = await ai.generateText({
           model,
+          providerOptions: {
+            openai: { store: false },
+          },
           prompt: `
 请使用内置工具对如下关键词进行网页搜索并且给出摘要：
 ${input.keywords.join(', ')}

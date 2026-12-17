@@ -114,6 +114,11 @@ export class MemoryStore {
     return Number(result.numDeletedRows) > 0;
   }
 
+  async deleteById(id: number): Promise<boolean> {
+    const result = await this.kysely.db.deleteFrom(MEMORY_TABLE).where('id', '=', id).executeTakeFirst();
+    return Number(result.numDeletedRows) > 0;
+  }
+
   private async prune(scope: MemoryScope): Promise<void> {
     const maxScopeCount = this.options.maxScopeCount;
     if (maxScopeCount <= 0) {

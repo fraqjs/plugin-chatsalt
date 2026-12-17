@@ -12,6 +12,7 @@
     "build": "pnpm build:server && pnpm build:webui",
     "build:server": "tsdown",
     "build:webui": "vite build",
+    "dev": "vite --mode mock",
     "dev:webui": "vite",
     "test": "tsx --test test/*.test.ts",
     "prepack": "pnpm build"
