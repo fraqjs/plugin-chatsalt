@@ -1,7 +1,11 @@
-name: Publish to npm
+name: Verify and Publish
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
 
 permissions:
   contents: read
@@ -11,8 +15,90 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.check_version.outputs.should_publish }}
+      version: ${{ steps.check_version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check package version change
+        id: check_version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+
+            const currentPkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const currentVersion = String(currentPkg.version ?? "").trim();
+
+            let previousVersion = "";
+            const before = process.env.BEFORE_SHA || "";
+            const zeroSha = /^0+$/.test(before);
+            const candidates = zeroSha ? ["HEAD~1"] : [before, "HEAD~1"];
+
+            for (const ref of candidates) {
+              if (!ref) continue;
+              try {
+                const raw = execFileSync("git", ["show", `${ref}:package.json`], {
+                  encoding: "utf8",
+                  stdio: ["ignore", "pipe", "ignore"],
+                });
+                previousVersion = String(JSON.parse(raw).version ?? "").trim();
+                break;
+              } catch {
+                // Ref does not exist or had no package.json; try next fallback.
+              }
+            }
+
+            const changed = Boolean(currentVersion) && currentVersion !== previousVersion;
+            console.log(`Previous version: ${previousVersion || "(none)"}`);
+            console.log(`Current version:  ${currentVersion || "(none)"}`);
+            console.log(`Should publish:   ${changed}`);
+
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `version=${currentVersion}\nshould_publish=${changed}\n`,
+            );
+          '
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint and format check
+        run: pnpm exec biome check
+
+      - name: Typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
   publish:
     name: Publish package
+    needs: verify
+    if: needs.verify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
