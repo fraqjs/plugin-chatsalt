@@ -23,6 +23,7 @@ import { DEFAULT_RECOMMENDED_FACES, faceName, parseMilkyCodes } from './milky';
 import { PeerNameCache } from './peer-cache';
 import { buildPromptMessage, buildSystemPrompt, extractSenderName } from './prompt';
 import {
+  appendPendingImages,
   deepseekWebSearchTool,
   describeImageTool,
   externalWebSearchTool,
@@ -30,6 +31,7 @@ import {
   getMessageTool,
   memoryTools,
   openWebPageTool,
+  type PendingImage,
   providerWebSearchToolForModel,
   type ThreadResources,
   viewImageTool,
@@ -582,9 +584,10 @@ export const ChatsaltPlugin = definePlugin({
           peerId: data.peer_id,
         };
 
+        const pendingImages: PendingImage[] = [];
         const tools: Record<string, ai.Tool> = {};
         if (!options.visionModel || options.visionModel === options.chatModel) {
-          tools.view_image = viewImageTool({ thread });
+          tools.view_image = viewImageTool({ ctx, thread, pendingImages });
         } else {
           tools.describe_image = describeImageTool({ ctx, thread, visionModel });
         }
@@ -654,7 +657,14 @@ export const ChatsaltPlugin = definePlugin({
           tools: tools,
           temperature: temperature,
           stopWhen: ai.stepCountIs(maxToolSteps),
-          prepareStep: cacheLatestStepMessage,
+          prepareStep: ({ stepNumber, messages }) => {
+            const nextMessages = appendPendingImages(messages, pendingImages);
+            const cached = cacheLatestStepMessage({ stepNumber, messages: nextMessages });
+            if (cached) {
+              return cached;
+            }
+            return nextMessages === messages ? undefined : { messages: nextMessages };
+          },
           // Keep multi-step Responses API calls stateless so follow-up steps send full items
           // (including encrypted reasoning) instead of server-stored `item_reference` pointers.
           providerOptions: {

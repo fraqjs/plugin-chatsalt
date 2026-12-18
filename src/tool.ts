@@ -6,6 +6,7 @@ import { ai, type XmlifyContext, xmlify } from '@fraqjs/plugin-ai';
 import z from 'zod';
 
 import { type DeepSeekSearchClient, DeepSeekSearchError } from './deepseek-search';
+import { type FetchedImage, fetchImage } from './image';
 import type { MemoryScope, MemoryStore } from './memory';
 import { fetchWebPage, type WebPageOptions } from './web-page';
 
@@ -19,42 +20,85 @@ function stringifyError(error: unknown): string {
 /** Resources referenced by the thread, keyed by the stable ids that appear in its XML. */
 export type ThreadResources = Omit<XmlifyContext, 'xmlContent'>;
 
+export interface PendingImage extends FetchedImage {
+  imageId: string;
+}
+
+export type ImageFetcher = (url: string, options?: { signal?: AbortSignal }) => Promise<FetchedImage>;
+
+function resolveImageUrl(
+  thread: ThreadResources,
+  imageId: string,
+): { ok: true; url: string } | { ok: false; error: string } {
+  if (imageId.startsWith('avatar:')) {
+    const uin = imageId.slice('avatar:'.length).trim();
+    if (!/^\d+$/.test(uin)) {
+      return { ok: false, error: `无效的头像 id: ${imageId}` };
+    }
+    return { ok: true, url: `https://q1.qlogo.cn/g?b=qq&nk=${uin}&s=640` };
+  }
+  const imageInfo = thread.resources[imageId];
+  if (!imageInfo) {
+    return { ok: false, error: `找不到 id 为 ${imageId} 的图片资源。` };
+  }
+  return { ok: true, url: imageInfo.url };
+}
+
+/**
+ * Drains images queued by `view_image` during the previous tool step and appends them as a single
+ * `user` message so vision models receive them via universal user-message image parts instead of
+ * provider-dependent multimodal `tool-result` payloads.
+ */
+export function appendPendingImages(messages: ai.ModelMessage[], pendingImages: PendingImage[]): ai.ModelMessage[] {
+  if (pendingImages.length === 0) {
+    return messages;
+  }
+  const batch = pendingImages.splice(0);
+  return [
+    ...messages,
+    {
+      role: 'user',
+      content: batch.flatMap((image) => [
+        { type: 'text', text: `[图片 ${image.imageId}]` },
+        { type: 'file', mediaType: image.mediaType, data: { type: 'data', data: image.data } },
+      ]),
+    },
+  ];
+}
+
 export interface ViewImageToolOptions {
+  ctx?: Context;
   thread: ThreadResources;
+  pendingImages: PendingImage[];
+  fetchImage?: ImageFetcher;
 }
 
 type ViewImageToolOutput = { ok: true; result: string } | { ok: false; error: string };
 
-export function viewImageTool({ thread }: ViewImageToolOptions): ai.Tool {
+export function viewImageTool({
+  ctx,
+  thread,
+  pendingImages,
+  fetchImage: downloadImage = fetchImage,
+}: ViewImageToolOptions): ai.Tool {
   return ai.tool({
     description: '查看图片内容',
     inputSchema: z.object({
       imageId: z.string().describe('图片的 id，可以是普通图片 id 或 avatar:QQ号 格式'),
     }),
-    execute: (input): ViewImageToolOutput => {
-      if (input.imageId.startsWith('avatar')) {
-        const uin = input.imageId.split(':')[1];
-        return { ok: true, result: `https://q1.qlogo.cn/g?b=qq&nk=${uin}&s=640` };
+    execute: async (input, { abortSignal }): Promise<ViewImageToolOutput> => {
+      const resolved = resolveImageUrl(thread, input.imageId);
+      if (!resolved.ok) {
+        return resolved;
       }
-      // normal image resource
-      const imageInfo = thread.resources[input.imageId];
-      if (!imageInfo) {
-        return { ok: false, error: `找不到 id 为 ${input.imageId} 的图片资源。` };
+      try {
+        const image = await downloadImage(resolved.url, { signal: abortSignal });
+        pendingImages.push({ imageId: input.imageId, ...image });
+        return { ok: true, result: `图片 ${input.imageId} 已加载，请查看紧随其后的图片内容。` };
+      } catch (error) {
+        ctx?.logger.error(`查看图片失败：${error}`);
+        return { ok: false, error: `查看图片失败: ${stringifyError(error)}` };
       }
-      return { ok: true, result: imageInfo.url };
-    },
-    toModelOutput: ({ output }) => {
-      if (output.ok) {
-        return {
-          type: 'content',
-          value: [{ type: 'file', mediaType: 'image', data: { type: 'url', url: new URL(output.result) } }],
-        };
-      }
-
-      return {
-        type: 'error-text',
-        value: `查看图片失败: ${output.error}`,
-      };
     },
   });
 }
@@ -63,31 +107,32 @@ export interface DescribeImageToolOptions {
   ctx: Context;
   thread: ThreadResources;
   visionModel: ai.LanguageModel;
+  fetchImage?: ImageFetcher;
 }
 
-export function describeImageTool({ ctx, thread, visionModel }: DescribeImageToolOptions): ai.Tool {
+export function describeImageTool({
+  ctx,
+  thread,
+  visionModel,
+  fetchImage: downloadImage = fetchImage,
+}: DescribeImageToolOptions): ai.Tool {
   return ai.tool({
     description: '描述图片内容，或对图片内容提出特定的问题。',
     inputSchema: z.object({
       imageId: z.string().describe('图片的 id，可以是普通图片 id 或 avatar:QQ号 格式'),
       question: z.string().optional().describe('对图片提出的问题'),
     }),
-    execute: async (input) => {
-      let url: string;
-      if (input.imageId.startsWith('avatar')) {
-        const uin = input.imageId.split(':')[1];
-        url = `https://q1.qlogo.cn/g?b=qq&nk=${uin}&s=640`;
-      } else {
-        const imageInfo = thread.resources[input.imageId];
-        if (!imageInfo) {
-          return { ok: false, error: `找不到 id 为 ${input.imageId} 的图片资源。` };
-        }
-        url = imageInfo.url;
+    execute: async (input, { abortSignal }) => {
+      const resolved = resolveImageUrl(thread, input.imageId);
+      if (!resolved.ok) {
+        return resolved;
       }
       try {
+        const image = await downloadImage(resolved.url, { signal: abortSignal });
         const question = input.question || '请描述这张图片的内容。';
         const { text } = await ai.generateText({
           model: visionModel,
+          abortSignal,
           providerOptions: {
             openai: { store: false },
           },
@@ -96,7 +141,7 @@ export function describeImageTool({ ctx, thread, visionModel }: DescribeImageToo
               role: 'user',
               content: [
                 { type: 'text', text: question },
-                { type: 'file', mediaType: 'image', data: { type: 'url', url: new URL(url) } },
+                { type: 'file', mediaType: image.mediaType, data: { type: 'data', data: image.data } },
               ],
             },
           ],
