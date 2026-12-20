@@ -60,6 +60,7 @@ chatsalt:
 | `visionModel` | 同 `chatModel` | 用于图像识别的语言模型，取值同上 |
 | `owners` | `[]` | 主人（管理员）QQ 号列表，可用于执行部分命令，但不会将相关信息注入提示词 |
 | `temperature` | `0.8` | 对话的温度参数 |
+| `reasoning` | 未设置（沿用提供商默认） | 主对话模型的推理等级，可选 `provider-default`、`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。实际支持的等级取决于所用模型与提供商 |
 | `maxToolSteps` | `10` | 调用工具时最多允许的步骤数 |
 | `trigger.keywords` | `[]` | 触发对话的关键词列表，消息中包含任一关键词即触发对话 |
 

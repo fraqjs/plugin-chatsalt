@@ -37,6 +37,19 @@ import {
   viewImageTool,
 } from './tool';
 
+export const REASONING_LEVELS = [
+  'provider-default',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+
 export interface ChatsaltPluginOptions {
   persona: string;
   chatModel?: string;
@@ -47,6 +60,8 @@ export interface ChatsaltPluginOptions {
   contextStep?: number;
   maxForwardDepth?: number;
   temperature?: number;
+  /** Reasoning effort level for the main chat model; omitted leaves the provider default unchanged. */
+  reasoning?: ReasoningLevel;
   maxToolSteps?: number;
   disableBuiltinSecurityPrompt?: boolean;
   extraPrompt?: string;
@@ -195,6 +210,10 @@ export const ChatsaltPlugin = definePlugin({
     }
     const maxForwardDepth = options.maxForwardDepth ?? 0;
     const temperature = options.temperature ?? 0.8;
+    const reasoning = options.reasoning;
+    if (reasoning !== undefined && !(REASONING_LEVELS as readonly string[]).includes(reasoning)) {
+      throw new Error(`Invalid reasoning level "${reasoning}"; expected one of ${REASONING_LEVELS.join(', ')}.`);
+    }
     const maxToolSteps = options.maxToolSteps ?? 10;
     const disableBuiltinSecurityPrompt = options.disableBuiltinSecurityPrompt ?? false;
 
@@ -656,6 +675,7 @@ export const ChatsaltPlugin = definePlugin({
           ],
           tools: tools,
           temperature: temperature,
+          ...(reasoning !== undefined ? { reasoning } : {}),
           stopWhen: ai.stepCountIs(maxToolSteps),
           prepareStep: ({ stepNumber, messages }) => {
             const nextMessages = appendPendingImages(messages, pendingImages);
@@ -822,6 +842,9 @@ export const ChatsaltPlugin = definePlugin({
       information.push(`===== Chatsalt 信息 =====`);
       information.push(`版本: ${pkg.version}`);
       information.push(`对话模型: ${stringifyModel(chatModel)}`);
+      if (reasoning) {
+        information.push(`推理等级: ${reasoning}`);
+      }
       if (options.visionModel && options.visionModel !== options.chatModel) {
         information.push(`视觉模型: ${stringifyModel(visionModel)}`);
       }
