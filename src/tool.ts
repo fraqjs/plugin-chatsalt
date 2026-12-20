@@ -3,19 +3,14 @@ import { google } from '@ai-sdk/google';
 import { openai } from '@ai-sdk/openai';
 import type { Context, milky } from '@fraqjs/fraq';
 import { ai, type XmlifyContext, xmlify } from '@fraqjs/plugin-ai';
+import { createGithubTools as githubTools } from '@github-tools/sdk';
 import z from 'zod';
 
 import { type DeepSeekSearchClient, DeepSeekSearchError } from './deepseek-search';
 import { type FetchedImage, fetchImage } from './image';
 import type { MemoryScope, MemoryStore } from './memory';
+import { stringifyError } from './utils';
 import { fetchWebPage, type WebPageOptions } from './web-page';
-
-function stringifyError(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return String(error);
-}
 
 /** Resources referenced by the thread, keyed by the stable ids that appear in its XML. */
 export type ThreadResources = Omit<XmlifyContext, 'xmlContent'>;
@@ -382,4 +377,101 @@ export function openWebPageTool({ ctx, ...options }: OpenWebPageToolOptions): ai
       }
     },
   });
+}
+
+export type ToolReactionKind = 'vision' | 'memory' | 'busy';
+
+export function toolReactionKind(toolName: string): ToolReactionKind {
+  switch (toolName) {
+    case 'describe_image':
+    case 'view_image':
+      return 'vision';
+    case 'add_memory':
+    case 'update_memory':
+    case 'delete_memory':
+      return 'memory';
+    default:
+      return 'busy';
+  }
+}
+
+export type WebSearchRuntime =
+  | { mode: 'none' }
+  | { mode: 'builtin'; model: ai.LanguageModel }
+  | { mode: 'external'; model: ai.LanguageModel }
+  | { mode: 'deepseek'; client: DeepSeekSearchClient };
+
+export interface BuildChatToolsOptions {
+  ctx: Context;
+  selfId: number;
+  message: milky.IncomingFriendMessage | milky.IncomingGroupMessage;
+  thread: ThreadResources;
+  pendingImages: PendingImage[];
+  visionModel?: ai.LanguageModel;
+  memoryStore?: MemoryStore;
+  memoryScope: MemoryScope;
+  webSearch: WebSearchRuntime;
+  webPage?: WebPageOptions;
+  githubToken?: string;
+}
+
+export function buildChatTools({
+  ctx,
+  selfId,
+  message,
+  thread,
+  pendingImages,
+  visionModel,
+  memoryStore,
+  memoryScope,
+  webSearch,
+  webPage,
+  githubToken,
+}: BuildChatToolsOptions): Record<string, ai.Tool> {
+  const tools: Record<string, ai.Tool> = {};
+
+  if (visionModel) {
+    tools.describe_image = describeImageTool({ ctx, thread, visionModel });
+  } else {
+    tools.view_image = viewImageTool({ ctx, thread, pendingImages });
+  }
+
+  tools.get_message = getMessageTool({
+    ctx,
+    scene: message.message_scene,
+    peerId: message.peer_id,
+    thread,
+  });
+
+  if (memoryStore) {
+    Object.assign(tools, memoryTools(memoryStore, memoryScope));
+  }
+
+  switch (webSearch.mode) {
+    case 'builtin':
+      tools.web_search = providerWebSearchToolForModel(webSearch.model);
+      break;
+    case 'external':
+      tools.web_search = externalWebSearchTool({ ctx, model: webSearch.model });
+      break;
+    case 'deepseek':
+      tools.web_search = deepseekWebSearchTool({
+        ctx,
+        client: webSearch.client,
+        question: extractQuestionText(message, selfId),
+      });
+      break;
+    case 'none':
+      break;
+  }
+
+  if (webPage) {
+    tools.open_web_page = openWebPageTool({ ctx, ...webPage });
+  }
+
+  if (githubToken) {
+    Object.assign(tools, githubTools({ token: githubToken, preset: 'repo-explorer' }));
+  }
+
+  return tools;
 }
