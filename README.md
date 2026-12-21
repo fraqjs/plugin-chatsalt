@@ -82,6 +82,22 @@ chatsalt:
 | `memory.maxWindow` | `20` | 在对话中最多注入的记忆条数 |
 | `memory.maxScopeCount` | `50` | 每个对话场景最多允许的记忆条数 |
 
+### 短期工作上下文
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `workingContext.enabled` | `true` | 是否在内存中缓存近期查看过的图片和工具查询摘要，减少对同一张图片或概念连续追问时的重复工具调用 |
+| `workingContext.noteTtlMs` | `1200000`（20 分钟） | 文本类查阅资料（图片描述、搜索摘要、网页、展开消息、GitHub 查询）的保留时长（毫秒） |
+| `workingContext.maxNotes` | `8` | 每个会话最多保留的查阅资料条数 |
+| `workingContext.maxNoteChars` | `4000` | 注入提示词的查阅资料总字符上限 |
+| `workingContext.imagePreloadTtlMs` | `600000`（10 分钟） | 原生视觉模式下，近期查看过的图片允许自动预加载的时长窗口（毫秒） |
+| `workingContext.imagePreloadMaxSeqGap` | `10` | 未直接回复原图或相关回复时，自动预加载图片的最大消息序号间隔 |
+| `workingContext.maxPreloadedImages` | `2` | 单轮对话最多自动预加载的图片张数；设为 `0` 可关闭自动预加载（仍保留二进制缓存） |
+| `workingContext.imageCacheTtlMs` | `1800000`（30 分钟） | 已下载图片二进制的缓存时长（毫秒），也能避免追问时 QQ 临时图片链接过期 |
+| `workingContext.toolCacheTtlMs` | `600000`（10 分钟） | 网页搜索与网页读取结果的短期去重缓存时长（毫秒） |
+
+短期工作上下文只保存在内存中，并且注入在 `<thread>` 末尾之后，不会破坏提示词前缀缓存。原生视觉模式下，如果用户直接回复原图消息或回复机器人刚关于该图的回答，即使超出消息间隔也会自动重新附带缓存中的图片；独立 `visionModel` 模式下，首次调用 `describe_image` 会同时缓存一份图片全景摘要供后续追问直接复用。
+
 ### 工具
 
 | 选项 | 默认值 | 说明 |

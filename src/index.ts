@@ -10,6 +10,7 @@ import { AutoScheduler } from './auto/scheduler';
 import { cacheBreakpoint } from './cache';
 import { ChatRunner } from './chat/runner';
 import { shouldTriggerChat } from './chat/trigger';
+import { WorkingContextStore } from './chat/working-context';
 import { registerCommands } from './commands';
 import { type ChatsaltPluginOptions, type ResolvedConfig, resolveConfig } from './config';
 import { DeepSeekSearchClient } from './deepseek-search';
@@ -60,6 +61,7 @@ export const ChatsaltPlugin = definePlugin({
         persona: config.persona,
         disableBuiltinSecurityPrompt: config.disableBuiltinSecurityPrompt,
         memoryEnabled: config.memory.enabled,
+        workingContextEnabled: config.workingContext.enabled,
         webSearchEnabled: config.webSearch.mode !== 'none',
         webPageEnabled: config.webPage.enabled,
         githubEnabled: config.github.enabled,
@@ -77,6 +79,8 @@ export const ChatsaltPlugin = definePlugin({
         })
       : undefined;
 
+    const workingContext = config.workingContext.enabled ? new WorkingContextStore(config.workingContext) : undefined;
+
     const activity = new ActivityRegistry({
       conversationLimit: config.webui.conversationLimit,
       warningLimit: config.webui.warningLimit,
@@ -93,6 +97,7 @@ export const ChatsaltPlugin = definePlugin({
       webSearch,
       systemPrompt,
       memoryStore,
+      workingContext,
       activity,
       hooks: {
         hasNewerMessage: (groupId, messageSeq) => autoScheduler?.hasNewerMessage(groupId, messageSeq) ?? false,

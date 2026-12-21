@@ -48,6 +48,26 @@ export interface ChatsaltPluginOptions {
     maxWindow?: number;
     maxScopeCount?: number;
   };
+  workingContext?: {
+    /** Keeps recent viewed images and tool lookups across follow-up turns within the same session. */
+    enabled?: boolean;
+    /** Retention window for text working notes (ms). Defaults to 20 minutes. */
+    noteTtlMs?: number;
+    /** Max text working notes kept per conversation scope. Defaults to 8. */
+    maxNotes?: number;
+    /** Total character budget for working notes injected into the prompt. Defaults to 4000. */
+    maxNoteChars?: number;
+    /** Window in which a viewed image stays eligible for automatic preloading (ms). Defaults to 10 minutes. */
+    imagePreloadTtlMs?: number;
+    /** Max message seq gap for automatic image preloading without a direct reply. Defaults to 10. */
+    imagePreloadMaxSeqGap?: number;
+    /** Max images preloaded automatically per turn (0 disables auto-preloading). Defaults to 2. */
+    maxPreloadedImages?: number;
+    /** Retention window for cached image binaries (ms). Defaults to 30 minutes. */
+    imageCacheTtlMs?: number;
+    /** Retention window for deduplicated tool responses (ms). Defaults to 10 minutes. */
+    toolCacheTtlMs?: number;
+  };
   builtinWebSearch?: {
     enabled?: boolean;
   };
@@ -112,6 +132,17 @@ export interface ResolvedConfig {
     maxWindow: number;
     maxScopeCount: number;
   };
+  workingContext: {
+    enabled: boolean;
+    noteTtlMs: number;
+    maxNotes: number;
+    maxNoteChars: number;
+    imagePreloadTtlMs: number;
+    imagePreloadMaxSeqGap: number;
+    maxPreloadedImages: number;
+    imageCacheTtlMs: number;
+    toolCacheTtlMs: number;
+  };
   webSearch: WebSearchConfig;
   webPage:
     | { enabled: false }
@@ -153,6 +184,37 @@ function resolveWebSearchConfig(options: ChatsaltPluginOptions): WebSearchConfig
   return { mode: 'none' };
 }
 
+function assertNonNegativeInteger(value: number, name: string): void {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer.`);
+  }
+}
+
+function resolveWorkingContextConfig(
+  options: ChatsaltPluginOptions['workingContext'],
+): ResolvedConfig['workingContext'] {
+  const resolved: ResolvedConfig['workingContext'] = {
+    enabled: options?.enabled ?? true,
+    noteTtlMs: options?.noteTtlMs ?? 20 * 60 * 1000,
+    maxNotes: options?.maxNotes ?? 8,
+    maxNoteChars: options?.maxNoteChars ?? 4000,
+    imagePreloadTtlMs: options?.imagePreloadTtlMs ?? 10 * 60 * 1000,
+    imagePreloadMaxSeqGap: options?.imagePreloadMaxSeqGap ?? 10,
+    maxPreloadedImages: options?.maxPreloadedImages ?? 2,
+    imageCacheTtlMs: options?.imageCacheTtlMs ?? 30 * 60 * 1000,
+    toolCacheTtlMs: options?.toolCacheTtlMs ?? 10 * 60 * 1000,
+  };
+  assertNonNegativeInteger(resolved.noteTtlMs, 'workingContext.noteTtlMs');
+  assertNonNegativeInteger(resolved.maxNotes, 'workingContext.maxNotes');
+  assertNonNegativeInteger(resolved.maxNoteChars, 'workingContext.maxNoteChars');
+  assertNonNegativeInteger(resolved.imagePreloadTtlMs, 'workingContext.imagePreloadTtlMs');
+  assertNonNegativeInteger(resolved.imagePreloadMaxSeqGap, 'workingContext.imagePreloadMaxSeqGap');
+  assertNonNegativeInteger(resolved.maxPreloadedImages, 'workingContext.maxPreloadedImages');
+  assertNonNegativeInteger(resolved.imageCacheTtlMs, 'workingContext.imageCacheTtlMs');
+  assertNonNegativeInteger(resolved.toolCacheTtlMs, 'workingContext.toolCacheTtlMs');
+  return resolved;
+}
+
 export function resolveConfig(options: ChatsaltPluginOptions): ResolvedConfig {
   const contextWindow = options.contextWindow ?? 20;
   const contextStep = options.contextStep ?? 10;
@@ -186,6 +248,7 @@ export function resolveConfig(options: ChatsaltPluginOptions): ResolvedConfig {
   });
 
   const webPageEnabled = options.webPage?.enabled ?? false;
+  const workingContext = resolveWorkingContextConfig(options.workingContext);
 
   return {
     persona: options.persona,
@@ -210,6 +273,7 @@ export function resolveConfig(options: ChatsaltPluginOptions): ResolvedConfig {
       maxWindow: options.memory?.maxWindow ?? 20,
       maxScopeCount: options.memory?.maxScopeCount ?? 50,
     },
+    workingContext,
     webSearch,
     webPage: webPageEnabled
       ? {

@@ -6,11 +6,12 @@ import { ai, type XmlifyContext, xmlify } from '@fraqjs/plugin-ai';
 import { createGithubTools as githubTools } from '@github-tools/sdk';
 import z from 'zod';
 
+import { truncateWorkingText, type WorkingContextScope, type WorkingContextStore } from './chat/working-context';
 import { type DeepSeekSearchClient, DeepSeekSearchError } from './deepseek-search';
 import { type FetchedImage, fetchImage } from './image';
 import type { MemoryScope, MemoryStore } from './memory';
 import { stringifyError } from './utils';
-import { fetchWebPage, type WebPageOptions } from './web-page';
+import { fetchWebPage, type WebPageContent, type WebPageOptions } from './web-page';
 
 /** Resources referenced by the thread, keyed by the stable ids that appear in its XML. */
 export type ThreadResources = Omit<XmlifyContext, 'xmlContent'>;
@@ -66,6 +67,10 @@ export interface ViewImageToolOptions {
   thread: ThreadResources;
   pendingImages: PendingImage[];
   fetchImage?: ImageFetcher;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
+  triggerSeq?: number;
+  viewedImageIds?: Set<string>;
 }
 
 type ViewImageToolOutput = { ok: true; result: string } | { ok: false; error: string };
@@ -75,6 +80,10 @@ export function viewImageTool({
   thread,
   pendingImages,
   fetchImage: downloadImage = fetchImage,
+  workingContext,
+  workingScope,
+  triggerSeq,
+  viewedImageIds,
 }: ViewImageToolOptions): ai.Tool {
   return ai.tool({
     description: '查看图片内容',
@@ -82,12 +91,23 @@ export function viewImageTool({
       imageId: z.string().describe('图片的 id，可以是普通图片 id 或 avatar:QQ号 格式'),
     }),
     execute: async (input, { abortSignal }): Promise<ViewImageToolOutput> => {
-      const resolved = resolveImageUrl(thread, input.imageId);
-      if (!resolved.ok) {
-        return resolved;
-      }
       try {
-        const image = await downloadImage(resolved.url, { signal: abortSignal });
+        let image =
+          workingContext && workingScope ? workingContext.getCachedImage(workingScope, input.imageId) : undefined;
+        if (!image) {
+          const resolved = resolveImageUrl(thread, input.imageId);
+          if (!resolved.ok) {
+            return resolved;
+          }
+          image = await downloadImage(resolved.url, { signal: abortSignal });
+        }
+        if (workingContext && workingScope) {
+          workingContext.rememberImage(workingScope, input.imageId, image, {
+            triggerSeq,
+            markViewed: true,
+          });
+        }
+        viewedImageIds?.add(input.imageId);
         pendingImages.push({ imageId: input.imageId, ...image });
         return { ok: true, result: `图片 ${input.imageId} 已加载，请查看紧随其后的图片内容。` };
       } catch (error) {
@@ -103,6 +123,9 @@ export interface DescribeImageToolOptions {
   thread: ThreadResources;
   visionModel: ai.LanguageModel;
   fetchImage?: ImageFetcher;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
+  triggerSeq?: number;
 }
 
 export function describeImageTool({
@@ -110,6 +133,9 @@ export function describeImageTool({
   thread,
   visionModel,
   fetchImage: downloadImage = fetchImage,
+  workingContext,
+  workingScope,
+  triggerSeq,
 }: DescribeImageToolOptions): ai.Tool {
   return ai.tool({
     description: '描述图片内容，或对图片内容提出特定的问题。',
@@ -118,13 +144,42 @@ export function describeImageTool({
       question: z.string().optional().describe('对图片提出的问题'),
     }),
     execute: async (input, { abortSignal }) => {
-      const resolved = resolveImageUrl(thread, input.imageId);
-      if (!resolved.ok) {
-        return resolved;
+      const trimmedQuestion = input.question?.trim();
+      const noteKey = `image_description:${input.imageId}`;
+      const existingNote = workingContext && workingScope ? workingContext.getNote(workingScope, noteKey) : undefined;
+
+      if (!trimmedQuestion && existingNote) {
+        return { ok: true, result: existingNote.content };
       }
+
       try {
-        const image = await downloadImage(resolved.url, { signal: abortSignal });
-        const question = input.question || '请描述这张图片的内容。';
+        let image =
+          workingContext && workingScope ? workingContext.getCachedImage(workingScope, input.imageId) : undefined;
+        if (!image) {
+          const resolved = resolveImageUrl(thread, input.imageId);
+          if (!resolved.ok) {
+            return resolved;
+          }
+          image = await downloadImage(resolved.url, { signal: abortSignal });
+        }
+        if (workingContext && workingScope) {
+          workingContext.rememberImage(workingScope, input.imageId, image, {
+            triggerSeq,
+            markViewed: false,
+          });
+        }
+
+        // On the first pass for an image, ask for a concise overview alongside any specific question so
+        // subsequent follow-up turns can reuse it without invoking the vision model again.
+        let promptText: string;
+        if (!existingNote) {
+          promptText = trimmedQuestion
+            ? `请先简明客观地概括这张图片的整体内容和关键可见文字（不超过 200 字），再重点回答以下问题：${trimmedQuestion}`
+            : '请简明客观地描述这张图片的整体内容、主体细节和关键可见文字（不超过 300 字）。';
+        } else {
+          promptText = trimmedQuestion || '请描述这张图片的内容。';
+        }
+
         const { text } = await ai.generateText({
           model: visionModel,
           abortSignal,
@@ -135,12 +190,33 @@ export function describeImageTool({
             {
               role: 'user',
               content: [
-                { type: 'text', text: question },
+                { type: 'text', text: promptText },
                 { type: 'file', mediaType: image.mediaType, data: { type: 'data', data: image.data } },
               ],
             },
           ],
         });
+
+        if (workingContext && workingScope && text.trim()) {
+          if (!existingNote) {
+            workingContext.recordNote(workingScope, {
+              key: noteKey,
+              kind: 'image_description',
+              title: `图片 ${input.imageId} 内容`,
+              content: text,
+              imageId: input.imageId,
+            });
+          } else {
+            workingContext.appendNote(workingScope, {
+              key: noteKey,
+              kind: 'image_description',
+              title: `图片 ${input.imageId} 内容`,
+              addition: trimmedQuestion ? `追问「${trimmedQuestion}」：${text}` : text,
+              imageId: input.imageId,
+            });
+          }
+        }
+
         return { ok: true, result: text };
       } catch (error) {
         ctx.logger.error(`描述图片失败：${error}`);
@@ -155,15 +231,39 @@ export interface GetMessageToolOptions {
   scene: 'friend' | 'group';
   peerId: number;
   thread: ThreadResources;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
 }
 
-export function getMessageTool({ ctx, scene, peerId, thread }: GetMessageToolOptions): ai.Tool {
+export function getMessageTool({
+  ctx,
+  scene,
+  peerId,
+  thread,
+  workingContext,
+  workingScope,
+}: GetMessageToolOptions): ai.Tool {
   return ai.tool({
     description: '获取指定消息的内容，包括合并转发消息的具体内容',
     inputSchema: z.object({
       seq: z.number().describe('消息的 seq'),
     }),
     execute: async (input) => {
+      const cached =
+        workingContext && workingScope ? workingContext.getCachedMessage(workingScope, input.seq) : undefined;
+      if (cached && workingContext && workingScope) {
+        Object.assign(thread.resources, cached.resources);
+        Object.assign(thread.files, cached.files);
+        Object.assign(thread.forwards, cached.forwards);
+        workingContext.recordNote(workingScope, {
+          key: `message:${input.seq}`,
+          kind: 'message',
+          title: `消息 seq=${input.seq}`,
+          content: cached.xmlContent,
+        });
+        return { ok: true, result: cached.xmlContent };
+      }
+
       const { message } = await ctx.client.get_message({
         message_scene: scene,
         peer_id: peerId,
@@ -178,6 +278,15 @@ export function getMessageTool({ ctx, scene, peerId, thread }: GetMessageToolOpt
       Object.assign(thread.resources, resources);
       Object.assign(thread.files, files);
       Object.assign(thread.forwards, forwards);
+      if (workingContext && workingScope) {
+        workingContext.rememberMessage(workingScope, input.seq, { xmlContent, resources, files, forwards });
+        workingContext.recordNote(workingScope, {
+          key: `message:${input.seq}`,
+          kind: 'message',
+          title: `消息 seq=${input.seq}`,
+          content: xmlContent,
+        });
+      }
       return { ok: true, result: xmlContent };
     },
   });
@@ -249,37 +358,108 @@ export function providerWebSearchToolForModel(model: ai.LanguageModel): ai.Tool 
   throw new Error(`Unsupported model provider: ${model.provider}`);
 }
 
+function normalizeSearchQuery(query: string): string {
+  return query.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeSearchKeywords(keywords: string[]): string {
+  return keywords
+    .map((item) => normalizeSearchQuery(item))
+    .filter(Boolean)
+    .sort()
+    .join('|');
+}
+
+function normalizePageUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+interface DeepSeekToolResultItem {
+  title: string;
+  url: string;
+  site?: string;
+  date?: string;
+  summary: string;
+}
+
+function formatDeepSeekResultsNote(items: DeepSeekToolResultItem[]): string {
+  return items
+    .slice(0, 5)
+    .map((item) => {
+      const meta = [item.site, item.date].filter(Boolean).join(', ');
+      const header = meta ? `${item.title} (${meta})` : item.title || item.url;
+      const summary = truncateWorkingText(item.summary.replace(/\s+/g, ' '), 240);
+      return `- ${header}: ${summary}`;
+    })
+    .join('\n');
+}
+
 export interface ExternalWebSearchToolOptions {
   ctx: Context;
   model: ai.LanguageModel;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
 }
 
-export function externalWebSearchTool({ ctx, model }: ExternalWebSearchToolOptions): ai.Tool {
+export function externalWebSearchTool({
+  ctx,
+  model,
+  workingContext,
+  workingScope,
+}: ExternalWebSearchToolOptions): ai.Tool {
   return ai.tool({
     description: '通过外部大模型进行网页搜索',
     inputSchema: z.object({
       keywords: z.array(z.string()).describe('搜索关键词'),
     }),
     execute: async (input) => {
+      const normalized = normalizeSearchKeywords(input.keywords);
+      const displayQuery = input.keywords
+        .map((k) => k.trim())
+        .filter(Boolean)
+        .join(' ');
+      const cacheKey = `web_search:external:${normalized}`;
+
       try {
-        const { text } = await ai.generateText({
-          model,
-          providerOptions: {
-            openai: { store: false },
-          },
-          prompt: `
+        let text = normalized ? workingContext?.getCachedToolResult<string>(cacheKey) : undefined;
+        if (text === undefined) {
+          const response = await ai.generateText({
+            model,
+            providerOptions: {
+              openai: { store: false },
+            },
+            prompt: `
 请使用内置工具对如下关键词进行网页搜索并且给出摘要：
 ${input.keywords.join(', ')}
 
 最多执行两次网页工具调用：先搜索，再按需打开一个最权威的官方页面，不要打开第二个页面。
 返回不超过 300 字的摘要。
-          `.trim(),
-          tools: {
-            web_search: providerWebSearchToolForModel(model),
-          },
-          reasoning: 'none',
-          maxRetries: 1,
-        });
+            `.trim(),
+            tools: {
+              web_search: providerWebSearchToolForModel(model),
+            },
+            reasoning: 'none',
+            maxRetries: 1,
+          });
+          text = response.text;
+          if (normalized && text.trim()) {
+            workingContext?.setCachedToolResult(cacheKey, text);
+          }
+        }
+        if (workingContext && workingScope && text.trim()) {
+          workingContext.recordNote(workingScope, {
+            key: `web_search:${normalized || displayQuery}`,
+            kind: 'web_search',
+            title: `网页搜索「${displayQuery || input.keywords.join(' ')}」`,
+            content: text,
+          });
+        }
         return { ok: true, result: text };
       } catch (error) {
         ctx.logger.error(`网页搜索失败：${error}`);
@@ -317,9 +497,17 @@ export interface DeepSeekWebSearchToolOptions {
   client: DeepSeekSearchClient;
   /** The user's original question, sent as `ori_question` so the search engine understands the intent. */
   question?: string;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
 }
 
-export function deepseekWebSearchTool({ ctx, client, question }: DeepSeekWebSearchToolOptions): ai.Tool {
+export function deepseekWebSearchTool({
+  ctx,
+  client,
+  question,
+  workingContext,
+  workingScope,
+}: DeepSeekWebSearchToolOptions): ai.Tool {
   return ai.tool({
     description: '使用搜索引擎搜索网页，返回相关网页的标题、链接、发布时间和摘要',
     inputSchema: z.object({
@@ -333,17 +521,35 @@ export function deepseekWebSearchTool({ ctx, client, question }: DeepSeekWebSear
         ),
     }),
     execute: async ({ query }) => {
+      const normalized = normalizeSearchQuery(query);
+      const cacheKey = `web_search:deepseek:${normalized}`;
+
       try {
-        const results = await client.search({ query, oriQuestion: question });
-        return {
-          ok: true,
-          result: results.map((result) => ({
+        let items = normalized ? workingContext?.getCachedToolResult<DeepSeekToolResultItem[]>(cacheKey) : undefined;
+        if (!items) {
+          const results = await client.search({ query, oriQuestion: question });
+          items = results.map((result) => ({
             title: result.title,
             url: result.url,
             site: result.siteName ?? undefined,
             date: result.date ?? undefined,
             summary: result.summary || result.snippet,
-          })),
+          }));
+          if (normalized && items.length > 0) {
+            workingContext?.setCachedToolResult(cacheKey, items);
+          }
+        }
+        if (workingContext && workingScope && items.length > 0) {
+          workingContext.recordNote(workingScope, {
+            key: `web_search:${normalized}`,
+            kind: 'web_search',
+            title: `网页搜索「${query.trim()}」`,
+            content: formatDeepSeekResultsNote(items),
+          });
+        }
+        return {
+          ok: true,
+          result: items,
         };
       } catch (error) {
         // An invalid key or an empty balance needs the operator's attention: throw so it is recorded as a
@@ -360,17 +566,35 @@ export function deepseekWebSearchTool({ ctx, client, question }: DeepSeekWebSear
 
 export interface OpenWebPageToolOptions extends WebPageOptions {
   ctx: Context;
+  workingContext?: WorkingContextStore;
+  workingScope?: WorkingContextScope;
 }
 
-export function openWebPageTool({ ctx, ...options }: OpenWebPageToolOptions): ai.Tool {
+export function openWebPageTool({ ctx, workingContext, workingScope, ...options }: OpenWebPageToolOptions): ai.Tool {
   return ai.tool({
     description: '打开指定的 HTTP 或 HTTPS URL，并读取 HTML、JSON、XML、Markdown、CSV 或纯文本内容',
     inputSchema: z.object({
       url: z.url().describe('要打开的网页 URL'),
     }),
     execute: async ({ url }) => {
+      const normalized = normalizePageUrl(url);
+      const cacheKey = `web_page:${normalized}`;
+
       try {
-        return { ok: true, result: await fetchWebPage(url, options) };
+        let page = workingContext?.getCachedToolResult<WebPageContent>(cacheKey);
+        if (!page) {
+          page = await fetchWebPage(url, options);
+          workingContext?.setCachedToolResult(cacheKey, page);
+        }
+        if (workingContext && workingScope) {
+          workingContext.recordNote(workingScope, {
+            key: `web_page:${normalized}`,
+            kind: 'web_page',
+            title: `网页「${page.title}」(${page.url})`,
+            content: page.content,
+          });
+        }
+        return { ok: true, result: page };
       } catch (error) {
         ctx.logger.error(`打开网页失败：${error}`);
         return { ok: false, error: `打开网页失败：${stringifyError(error)}` };
@@ -410,6 +634,8 @@ export interface BuildChatToolsOptions {
   visionModel?: ai.LanguageModel;
   memoryStore?: MemoryStore;
   memoryScope: MemoryScope;
+  workingContext?: WorkingContextStore;
+  viewedImageIds?: Set<string>;
   webSearch: WebSearchRuntime;
   webPage?: WebPageOptions;
   githubToken?: string;
@@ -424,16 +650,34 @@ export function buildChatTools({
   visionModel,
   memoryStore,
   memoryScope,
+  workingContext,
+  viewedImageIds,
   webSearch,
   webPage,
   githubToken,
 }: BuildChatToolsOptions): Record<string, ai.Tool> {
   const tools: Record<string, ai.Tool> = {};
+  const workingScope: WorkingContextScope = memoryScope;
 
   if (visionModel) {
-    tools.describe_image = describeImageTool({ ctx, thread, visionModel });
+    tools.describe_image = describeImageTool({
+      ctx,
+      thread,
+      visionModel,
+      workingContext,
+      workingScope,
+      triggerSeq: message.message_seq,
+    });
   } else {
-    tools.view_image = viewImageTool({ ctx, thread, pendingImages });
+    tools.view_image = viewImageTool({
+      ctx,
+      thread,
+      pendingImages,
+      workingContext,
+      workingScope,
+      triggerSeq: message.message_seq,
+      viewedImageIds,
+    });
   }
 
   tools.get_message = getMessageTool({
@@ -441,6 +685,8 @@ export function buildChatTools({
     scene: message.message_scene,
     peerId: message.peer_id,
     thread,
+    workingContext,
+    workingScope,
   });
 
   if (memoryStore) {
@@ -452,13 +698,20 @@ export function buildChatTools({
       tools.web_search = providerWebSearchToolForModel(webSearch.model);
       break;
     case 'external':
-      tools.web_search = externalWebSearchTool({ ctx, model: webSearch.model });
+      tools.web_search = externalWebSearchTool({
+        ctx,
+        model: webSearch.model,
+        workingContext,
+        workingScope,
+      });
       break;
     case 'deepseek':
       tools.web_search = deepseekWebSearchTool({
         ctx,
         client: webSearch.client,
         question: extractQuestionText(message, selfId),
+        workingContext,
+        workingScope,
       });
       break;
     case 'none':
@@ -466,7 +719,7 @@ export function buildChatTools({
   }
 
   if (webPage) {
-    tools.open_web_page = openWebPageTool({ ctx, ...webPage });
+    tools.open_web_page = openWebPageTool({ ctx, workingContext, workingScope, ...webPage });
   }
 
   if (githubToken) {

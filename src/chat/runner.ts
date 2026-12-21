@@ -8,10 +8,22 @@ import type { ResolvedConfig } from '../config';
 import type { MemoryStore } from '../memory';
 import { parseMilkyCodes } from '../milky';
 import { buildPromptMessage, extractSenderName } from '../prompt';
-import { appendPendingImages, buildChatTools, type PendingImage, type WebSearchRuntime } from '../tool';
+import {
+  appendPendingImages,
+  buildChatTools,
+  extractQuestionText,
+  type PendingImage,
+  type WebSearchRuntime,
+} from '../tool';
 import { stringifyError } from '../utils';
 import { ChatReactions } from './reactions';
 import { buildThreadContext, type ChatMessage, type ThreadContext } from './thread';
+import {
+  type PreloadedImage,
+  truncateWorkingText,
+  type WorkingContextScope,
+  type WorkingContextStore,
+} from './working-context';
 
 export interface ChatHooks {
   /** Checked right before sending an auto-mode group reply to decide whether to quote the target message. */
@@ -28,6 +40,7 @@ export interface ChatRunnerDeps {
   webSearch: WebSearchRuntime;
   systemPrompt: ai.SystemModelMessage;
   memoryStore?: MemoryStore;
+  workingContext?: WorkingContextStore;
   activity: ActivityRegistry;
   hooks?: ChatHooks;
   /** Overridable for testing. */
@@ -84,6 +97,72 @@ class ChatMetricsTracker {
   }
 }
 
+const SELF_RECORDED_TOOLS = new Set([
+  'view_image',
+  'describe_image',
+  'get_message',
+  'web_search',
+  'open_web_page',
+  'add_memory',
+  'update_memory',
+  'delete_memory',
+]);
+
+function extractRepliedSeqs(message: ChatMessage): number[] {
+  const seqs: number[] = [];
+  for (const segment of message.segments) {
+    if (segment.type === 'reply') {
+      seqs.push(segment.data.message_seq);
+    }
+  }
+  return seqs;
+}
+
+function summarizeExternalToolOutput(output: unknown): string {
+  if (typeof output === 'string') {
+    return truncateWorkingText(output.replace(/\s+/g, ' '), 1000);
+  }
+  try {
+    return truncateWorkingText(JSON.stringify(output), 1000);
+  } catch {
+    return '';
+  }
+}
+
+function formatBuiltinSearchNote(
+  question: string,
+  replyText: string,
+  sources: ReadonlyArray<{ sourceType: string; url?: string; title?: string }>,
+): string | undefined {
+  const urlSources = sources.filter(
+    (source): source is { sourceType: 'url'; url: string; title?: string } =>
+      source.sourceType === 'url' && typeof source.url === 'string' && source.url.length > 0,
+  );
+  if (urlSources.length === 0) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  if (question) {
+    lines.push(`问题：${truncateWorkingText(question, 160)}`);
+  }
+  if (replyText.trim()) {
+    lines.push(`要点：${truncateWorkingText(replyText.replace(/\s+/g, ' '), 400)}`);
+  }
+  lines.push('参考来源：');
+  for (const source of urlSources) {
+    if (seen.has(source.url)) {
+      continue;
+    }
+    seen.add(source.url);
+    lines.push(`- ${source.title ? `${source.title} (${source.url})` : source.url}`);
+    if (seen.size >= 5) {
+      break;
+    }
+  }
+  return lines.join('\n');
+}
+
 export class ChatRunner {
   private readonly generateText: typeof ai.generateText;
   private readonly buildThread: typeof buildThreadContext;
@@ -98,7 +177,8 @@ export class ChatRunner {
    * shown, `no_reply` always suppresses the reply, and shadow mode records the reply without sending it.
    */
   async run(selfId: number, data: ChatMessage, autoReply?: AutoReply): Promise<void> {
-    const { ctx, config, chatModel, visionModel, webSearch, systemPrompt, memoryStore, activity } = this.deps;
+    const { ctx, config, chatModel, visionModel, webSearch, systemPrompt, memoryStore, workingContext, activity } =
+      this.deps;
     const isAuto = autoReply !== undefined;
     const metrics = new ChatMetricsTracker();
     const reactions = new ChatReactions(ctx, data, !isAuto);
@@ -134,11 +214,25 @@ export class ChatRunner {
         maxForwardDepth: config.maxForwardDepth,
       });
 
-      const memoryScope = {
+      const memoryScope: WorkingContextScope = {
         selfId,
         scene: data.message_scene,
         peerId: data.peer_id,
       };
+      workingContext?.hydrateCachedResources(memoryScope, threadCtx.thread);
+
+      const repliedSeqs = extractRepliedSeqs(data);
+      const preloadedImages: PreloadedImage[] =
+        workingContext && !visionModel
+          ? workingContext.selectPreloadedImages(memoryScope, {
+              currentSeq: data.message_seq,
+              repliedSeqs,
+              threadResources: threadCtx.thread.resources,
+            })
+          : [];
+      const workingNotes = workingContext ? workingContext.listNotes(memoryScope) : [];
+      const viewedImageIds = new Set<string>(preloadedImages.map((image) => image.imageId));
+
       const pendingImages: PendingImage[] = [];
       const tools = buildChatTools({
         ctx,
@@ -149,12 +243,14 @@ export class ChatRunner {
         visionModel,
         memoryStore,
         memoryScope,
+        workingContext,
+        viewedImageIds,
         webSearch,
         webPage: config.webPage.enabled ? config.webPage.options : undefined,
         githubToken: config.github.enabled ? config.github.token : undefined,
       });
 
-      const { text } = await this.generateText({
+      const generation = await this.generateText({
         model: chatModel,
         instructions: systemPrompt,
         messages: [
@@ -168,6 +264,8 @@ export class ChatRunner {
             targetIsLatest: threadCtx.targetIsLatest,
             thread: threadCtx.threadXml,
             memories: await memoryStore?.recall(memoryScope),
+            workingNotes,
+            preloadedImages,
             auto: autoReply
               ? {
                   reason: autoReply.reason,
@@ -211,13 +309,48 @@ export class ChatRunner {
               message: `工具 ${e.toolCall.toolName} 调用失败`,
               detail: stringifyError(e.toolOutput.error),
             });
-          } else if (config.debug.logAllToolCalls) {
-            ctx.logger.debug(
-              `Tool call (${e.toolCall.toolName}) -> ${JSON.stringify(e.toolOutput.output)} (${e.toolExecutionMs}ms)`,
-            );
+          } else {
+            if (workingContext && !SELF_RECORDED_TOOLS.has(e.toolCall.toolName)) {
+              const summary = summarizeExternalToolOutput(e.toolOutput.output);
+              if (summary) {
+                const inputKey = truncateWorkingText(JSON.stringify(e.toolCall.input ?? {}), 120);
+                workingContext.recordNote(memoryScope, {
+                  key: `github:${e.toolCall.toolName}:${inputKey}`,
+                  kind: 'github',
+                  title: `GitHub ${e.toolCall.toolName}(${inputKey})`,
+                  content: summary,
+                });
+              }
+            }
+            if (config.debug.logAllToolCalls) {
+              ctx.logger.debug(
+                `Tool call (${e.toolCall.toolName}) -> ${JSON.stringify(e.toolOutput.output)} (${e.toolExecutionMs}ms)`,
+              );
+            }
           }
         },
       });
+
+      const { text } = generation;
+      if (
+        workingContext &&
+        webSearch.mode === 'builtin' &&
+        !text.trimStart().startsWith('no_reply') &&
+        Array.isArray(generation.sources) &&
+        generation.sources.length > 0
+      ) {
+        const question = extractQuestionText(data, selfId);
+        const content = formatBuiltinSearchNote(question, text, generation.sources);
+        if (content) {
+          const keySuffix = question ? question.toLowerCase().slice(0, 80) : String(data.message_seq);
+          workingContext.recordNote(memoryScope, {
+            key: `web_search:builtin:${keySuffix}`,
+            kind: 'web_search',
+            title: question ? `内置网页搜索「${truncateWorkingText(question, 60)}」` : '内置网页搜索结果',
+            content,
+          });
+        }
+      }
 
       await this.deliverReply({
         selfId,
@@ -225,6 +358,8 @@ export class ChatRunner {
         text,
         isAuto,
         threadCtx,
+        memoryScope,
+        viewedImageIds,
         recordContext,
         conversationContext,
         metrics,
@@ -248,13 +383,27 @@ export class ChatRunner {
     text: string;
     isAuto: boolean;
     threadCtx: ThreadContext;
+    memoryScope: WorkingContextScope;
+    viewedImageIds: Set<string>;
     recordContext: RecordContext;
     conversationContext: ConversationContext;
     metrics: ChatMetricsTracker;
     reactions: ChatReactions;
   }): Promise<void> {
-    const { ctx, config, activity, hooks } = this.deps;
-    const { selfId, data, text, isAuto, threadCtx, recordContext, conversationContext, metrics, reactions } = params;
+    const { ctx, config, workingContext, activity, hooks } = this.deps;
+    const {
+      selfId,
+      data,
+      text,
+      isAuto,
+      threadCtx,
+      memoryScope,
+      viewedImageIds,
+      recordContext,
+      conversationContext,
+      metrics,
+      reactions,
+    } = params;
 
     const declined = text.trimStart().startsWith('no_reply');
     if (isAuto && declined) {
@@ -323,11 +472,18 @@ export class ChatRunner {
       !isAuto || data.message_scene !== 'group' || Boolean(hooks?.hasNewerMessage?.(data.peer_id, data.message_seq));
     const message = quote ? [seg.reply(data.message_seq), ...parsed.segments] : parsed.segments;
     switch (data.message_scene) {
-      case 'friend':
-        await ctx.client.send_private_message({ user_id: data.sender_id, message });
+      case 'friend': {
+        const sent = await ctx.client.send_private_message({ user_id: data.sender_id, message });
+        if (workingContext && viewedImageIds.size > 0) {
+          workingContext.linkImagesToReplySeq(memoryScope, viewedImageIds, sent.message_seq);
+        }
         break;
+      }
       case 'group': {
         const sent = await ctx.client.send_group_message({ group_id: data.peer_id, message });
+        if (workingContext && viewedImageIds.size > 0) {
+          workingContext.linkImagesToReplySeq(memoryScope, viewedImageIds, sent.message_seq);
+        }
         hooks?.onGroupMessageSent?.(data.peer_id, sent.message_seq, parsed.plain);
         break;
       }
